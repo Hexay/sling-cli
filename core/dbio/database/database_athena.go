@@ -211,11 +211,7 @@ func (conn *AthenaConn) ensureQuotes(sql string) string {
 
 	// DML statements take double quotes. Use the first keyword so that DDL
 	// with a column like `deleted_from` keeps its backticks.
-	firstKeyword := strings.TrimSpace(trimmedSQL)
-	if i := strings.IndexAny(firstKeyword, " \t\r\n("); i >= 0 {
-		firstKeyword = firstKeyword[:i]
-	}
-	if g.In(firstKeyword, "delete", "merge", "insert") ||
+	if g.In(firstKeyword(trimmedSQL), "delete", "merge", "insert") ||
 		(strings.Contains(trimmedSQL, "select") && strings.Contains(trimmedSQL, "from")) ||
 		// (strings.Contains(trimmedSQL, "drop") && strings.Contains(trimmedSQL, "table")) ||
 		(strings.Contains(trimmedSQL, "drop") && strings.Contains(trimmedSQL, "view")) ||
@@ -225,6 +221,51 @@ func (conn *AthenaConn) ensureQuotes(sql string) string {
 	}
 
 	return sql
+}
+
+// firstKeyword returns the first word of a lower case SQL text without comments
+func firstKeyword(sql string) string {
+	sql = strings.TrimLeft(sql, " \t\r\n(")
+	if i := strings.IndexAny(sql, " \t\r\n("); i >= 0 {
+		return sql[:i]
+	}
+	return sql
+}
+
+// athenaStopTimeout is below the 5 seconds that a cancelled task waits for its reader or writer
+const athenaStopTimeout = 4 * time.Second
+
+// stopQuery stops a query whose context was cancelled. The request needs its
+// own context, since the SDK does not send one with a cancelled context.
+func (conn *AthenaConn) stopQuery(queryID, sql string) {
+	if !conn.isSafeToStop(sql) {
+		g.Debug("Athena query %s can leave partial data when stopped, letting it finish", queryID)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), athenaStopTimeout)
+	defer cancel()
+
+	_, err := conn.Client.StopQueryExecution(ctx, &athena.StopQueryExecutionInput{
+		QueryExecutionId: aws.String(queryID),
+	})
+	if err != nil {
+		g.Warn("could not stop Athena query %s, it may still be running: %s", queryID, g.ErrMsg(err))
+	}
+}
+
+// isSafeToStop tells if a stopped query leaves no partial data for readers.
+// INSERT and CTAS on Hive tables, and UNLOAD, keep the files written so far.
+// DELETE, UPDATE and MERGE only run on Iceberg tables, which commit at the end.
+func (conn *AthenaConn) isSafeToStop(sql string) bool {
+	trimmedSQL, _ := TrimSQLComments(strings.ToLower(sql))
+	switch firstKeyword(trimmedSQL) {
+	case "select", "with", "delete", "update", "merge":
+		return true
+	case "unload":
+		return strings.Contains(sql, g.F("to '%s/%s/", conn.StagingLocation, tempCloudStorageFolder))
+	}
+	return false
 }
 
 // ExecContext executes the sql query
@@ -311,6 +352,9 @@ func (conn *AthenaConn) ExecContext(ctx context.Context, sql string, args ...int
 			QueryExecutionId: aws.String(queryID),
 		})
 		if err != nil {
+			if ctx.Err() != nil {
+				conn.stopQuery(queryID, sql)
+			}
 			return nil, g.Error(err, "Failed to get query execution status")
 		}
 
@@ -333,10 +377,7 @@ func (conn *AthenaConn) ExecContext(ctx context.Context, sql string, args ...int
 		// Wait before polling again
 		select {
 		case <-ctx.Done():
-			// Context cancelled
-			conn.Client.StopQueryExecution(ctx, &athena.StopQueryExecutionInput{
-				QueryExecutionId: aws.String(queryID),
-			})
+			conn.stopQuery(queryID, sql)
 			return nil, g.Error("Query execution cancelled by context")
 		case <-time.After(time.Second):
 			// Continue polling
@@ -415,6 +456,9 @@ func (conn *AthenaConn) StreamRowsContext(ctx context.Context, sql string, optio
 			QueryExecutionId: aws.String(queryID),
 		})
 		if err != nil {
+			if ctx.Err() != nil {
+				conn.stopQuery(queryID, sql)
+			}
 			return nil, g.Error(err, "Failed to get query execution status")
 		}
 
@@ -434,10 +478,7 @@ func (conn *AthenaConn) StreamRowsContext(ctx context.Context, sql string, optio
 		// Wait before polling again
 		select {
 		case <-ctx.Done():
-			// Context cancelled
-			conn.Client.StopQueryExecution(ctx, &athena.StopQueryExecutionInput{
-				QueryExecutionId: aws.String(queryID),
-			})
+			conn.stopQuery(queryID, sql)
 			return nil, g.Error("Query execution cancelled by context")
 		case <-time.After(time.Second):
 			// Continue polling
