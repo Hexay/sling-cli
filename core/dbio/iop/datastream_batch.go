@@ -149,10 +149,21 @@ func (b *Batch) Close() {
 func (b *Batch) Rows() iter.Seq[[]any] {
 	return func(yield func([]any) bool) {
 		defer b.release()
+		var check func(row []any) error
+		if b.ds.NewRowCheck != nil {
+			check = b.ds.NewRowCheck(b.Columns)
+		}
 		send := func(rows [][]any) bool {
 			for i, row := range rows {
 				row = b.shapeRow(row)
 				rows[i] = row
+				if check != nil {
+					if err := check(row); err != nil {
+						b.ds.Context.CaptureErr(err)
+						b.ds.Context.Cancel()
+						return false
+					}
+				}
 				atomic.AddUint64(&b.ds.Count, 1)
 				if !yield(row) {
 					return false

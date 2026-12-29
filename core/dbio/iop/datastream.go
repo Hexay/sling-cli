@@ -87,6 +87,10 @@ type Datastream struct {
 	rs        *RecordStream
 	ArrowOnly bool
 	arrowFile *ArrowFile // a local file that the sink loads by itself
+
+	// NewRowCheck gives the check for the rows of a batch with these columns. A
+	// row with an error does not reach the consumer, and the stream stops.
+	NewRowCheck func(columns Columns) func(row []any) error
 }
 
 // ArrowFile is a local Arrow IPC file (file format) that a sink may load by

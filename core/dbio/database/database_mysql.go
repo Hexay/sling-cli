@@ -527,6 +527,8 @@ func (conn *MySQLConn) BulkImportStream(tableFName string, ds *iop.Datastream) (
 		return
 	}
 
+	// before Shape, which can replace the columns of the stream
+	srcColumns := append(iop.Columns{}, ds.Columns...)
 	ds, err = ds.Shape(columns)
 	if err != nil {
 		err = g.Error(err, "could not shape stream")
@@ -540,6 +542,12 @@ func (conn *MySQLConn) BulkImportStream(tableFName string, ds *iop.Datastream) (
 	adjustColumnType := cast.ToBool(conn.GetProp("adjust_column_type"))
 
 	if conn.localInfileEnabled && useBulk && !adjustColumnType {
+		limits, err := conn.getLimits(tableFName, ds, srcColumns)
+		if err != nil {
+			return 0, err
+		}
+		ds.NewRowCheck = limits.rowCheck
+
 		// Use native Go driver - no external binary needed
 		return conn.LoadDataLocal(tableFName, ds)
 	}
@@ -555,6 +563,23 @@ func (conn *MySQLConn) BulkImportStream(tableFName string, ds *iop.Datastream) (
 
 	// Final fallback: InsertBatchStream
 	g.Trace("using InsertBatchStream as fallback")
+	return conn.insertBatchStream(tableFName, ds, srcColumns)
+}
+
+// InsertBatchStream inserts a stream into a table in batch
+func (conn *MySQLConn) InsertBatchStream(tableFName string, ds *iop.Datastream) (count uint64, err error) {
+	return conn.insertBatchStream(tableFName, ds, append(iop.Columns{}, ds.Columns...))
+}
+
+func (conn *MySQLConn) insertBatchStream(tableFName string, ds *iop.Datastream, srcColumns iop.Columns) (count uint64, err error) {
+	// for each batch, since adjust_column_type can widen the table between them
+	ds.NewRowCheck = func(columns iop.Columns) func(row []any) error {
+		limits, err := conn.getLimits(tableFName, ds, srcColumns)
+		if err != nil {
+			return func([]any) error { return err }
+		}
+		return limits.rowCheck(columns)
+	}
 	return conn.BaseConn.InsertBatchStream(tableFName, ds)
 }
 

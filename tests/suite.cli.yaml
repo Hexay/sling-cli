@@ -5891,3 +5891,47 @@
     - 'stream did not start: SLING_TIMEOUT reached'
     - 'stopped in time'
     - 'next stream has no output'
+
+# A late value that does not fit the type of the first rows was rounded, or lost
+# its time, without an error. Both LOAD DATA and inserts must fail.
+- id: 1213
+  name: 'CSV to MySQL fails on a late value that does not fit the column'
+  run: |
+    mkdir -p /tmp/sling_1213
+    awk 'BEGIN{print "id,price,day"; for(i=1;i<2000;i++) print i","i",2026-01-01"; print "2000,19.99,2026-01-01"}' > /tmp/sling_1213/price.csv
+    awk 'BEGIN{print "id,price,day"; for(i=1;i<2000;i++) print i","i",2026-01-01"; print "2000,20,2026-01-01 10:30:00"}' > /tmp/sling_1213/day.csv
+    for bulk in true false; do
+      for name in price day; do
+        sling run --src-stream file:///tmp/sling_1213/$name.csv --tgt-conn MYSQL --tgt-object mysql.late_1213 --mode full-refresh --tgt-options "{use_bulk: $bulk}" || echo "$name use_bulk=$bulk failed"
+      done
+    done
+    sling run --src-stream file:///tmp/sling_1213/price.csv --tgt-conn MYSQL --tgt-object mysql.late_1213 --mode full-refresh --columns '{price: decimal}'
+    sling run --src-conn MYSQL --src-stream 'select id, price from mysql.late_1213 where id = 2000' --stdout
+    sling conns exec MYSQL 'drop table mysql.late_1213'
+    rm -rf /tmp/sling_1213
+  output_contains:
+    - 'price use_bulk=true failed'
+    - 'price use_bulk=false failed'
+    - 'day use_bulk=true failed'
+    - 'day use_bulk=false failed'
+    - 'value 19.99 of column price does not fit'
+    - 'value 2026-01-01 10:30:00 of column day does not fit date'
+    - '2000,19.99'
+
+# Five integer columns become decimals 200 rows apart. The check of the values
+# must not use the connection while adjust_column_type changes a column on it.
+- id: 1214
+  name: 'CSV to MySQL with adjust_column_type widens several columns in one load'
+  run: |
+    awk 'BEGIN{print "id,a,b,c,d,e"; for(i=1;i<=6000;i++){r=i; for(c=0;c<5;c++) r=r","i (i>2000+200*c?".5":""); print r}}' > /tmp/sling_1214.csv
+    for n in 1 2 3; do
+      sling run --src-stream file:///tmp/sling_1214.csv --tgt-conn MYSQL --tgt-object mysql.widen_1214 --mode full-refresh --tgt-options '{adjust_column_type: true}' && echo "load $n done"
+    done
+    sling run --src-conn MYSQL --src-stream "select concat_ws(' ', count(*), round(sum(a)), round(sum(b)), round(sum(c)), round(sum(d)), round(sum(e))) as v from mysql.widen_1214" --stdout
+    sling conns exec MYSQL 'drop table mysql.widen_1214'
+    rm -f /tmp/sling_1214.csv
+  output_contains:
+    - 'load 1 done'
+    - 'load 2 done'
+    - 'load 3 done'
+    - '6000 18005000 18004900 18004800 18004700 18004600'
